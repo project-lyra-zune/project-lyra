@@ -1,0 +1,3 @@
+# Keep the generated BattPct fragment in-tree; the repo root ignores *.xur.
+!scenes/
+!scenes/BattPct.xur
