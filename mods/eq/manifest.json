@@ -1,0 +1,210 @@
+{
+  "mod_id": "eq",
+  "name": "EQ",
+  "version": "1.0.5",
+  "author": "JR Hari Nandha",
+  "category": "Media",
+  "experimental": true,
+  "requires": [
+    "lyra.mod_runtime@2"
+  ],
+  "description": "BETA. Live headphone EQ for stock Zune HD playback, with five presets (including Crinacle-derived SM4 and HD599 targets), gain, leveller, crossfeed, and CPU / second-core options. Tested on one Zune HD running firmware 4.5.114.",
+  "changelog": "1.0.5: Goes idle when EQ is off or there has been no audio for 3 seconds, with no CPU vote and no per-minute logging. The first ~100 ms after resume may play unprocessed. Includes @/eq-live.axf in the deployment payload.",
+  "persistent": [
+    "settings.txt",
+    "settings.bak"
+  ],
+  "actions": [],
+  "daemons": [
+    {
+      "binary": "@/eqd.exe"
+    }
+  ],
+  "settings": [
+    {
+      "id": "eq",
+      "type": "bool",
+      "label": "EQ",
+      "default": true,
+      "persist": false,
+      "quick_toggle": true,
+      "quick_icon": "@asset/eq-big.png",
+      "status": "state"
+    },
+    {
+      "id": "preset_sm4",
+      "type": "bool",
+      "label": "SM4",
+      "default": true,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "preset_hd599",
+      "type": "bool",
+      "label": "HD599",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "preset_loric10",
+      "type": "bool",
+      "label": "Loric Gentle",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "preset_sm4_crin",
+      "type": "bool",
+      "label": "SM4 Crin",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "preset_hd599_crin",
+      "type": "bool",
+      "label": "HD599 Crin",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "gain_m3",
+      "type": "bool",
+      "label": "Gain -3 dB",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "gain_0",
+      "type": "bool",
+      "label": "Gain 0 dB",
+      "default": true,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "gain_p3",
+      "type": "bool",
+      "label": "Gain +3 dB",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "leveller_low",
+      "type": "bool",
+      "label": "Leveller Low",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "leveller_medium",
+      "type": "bool",
+      "label": "Leveller Medium",
+      "default": true,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "leveller_high",
+      "type": "bool",
+      "label": "Leveller High",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "crossfeed_low",
+      "type": "bool",
+      "label": "Crossfeed Low",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "crossfeed_medium",
+      "type": "bool",
+      "label": "Crossfeed Medium",
+      "default": true,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "crossfeed_high",
+      "type": "bool",
+      "label": "Crossfeed High",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "cpu_600",
+      "type": "bool",
+      "label": "CPU 600 MHz",
+      "default": true,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "cpu_500",
+      "type": "bool",
+      "label": "CPU 500 MHz",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "cpu_400",
+      "type": "bool",
+      "label": "CPU 400 MHz",
+      "default": false,
+      "persist": false,
+      "quick_toggle": false
+    },
+    {
+      "id": "second_core",
+      "type": "bool",
+      "label": "Second core",
+      "default": true,
+      "persist": false,
+      "quick_toggle": false
+    }
+  ],
+  "status": [
+    {
+      "id": "state",
+      "states": [
+        "Off",
+        "SM4",
+        "HD599",
+        "Loric",
+        "Loric Gentle",
+        "SM4 Crin",
+        "HD599 Crin",
+        "Waiting for audio"
+      ]
+    }
+  ],
+  "status_icons": [
+    {
+      "source": "status/state",
+      "image": "@asset/eq.png",
+      "frames": [
+        null,
+        "00C000",
+        "00C000",
+        "00C000",
+        "00C000",
+        "00C000",
+        "00C000",
+        null
+      ]
+    }
+  ]
+}
