@@ -8,6 +8,7 @@
 #define BATT_IPC_MAP_NAME      L"zune-mod-battpct-v1"
 #define BATT_IPC_EVT_GEMSTONE  L"zune-mod-battpct-ui-gem"
 #define BATT_IPC_EVT_SERVICESD L"zune-mod-battpct-ui-svc"
+#define BATT_IPC_EVT_REFRESH   L"zune-mod-battpct-evt-refresh"
 
 typedef struct {
     DWORD         magic;

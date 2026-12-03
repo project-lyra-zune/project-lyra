@@ -1,6 +1,6 @@
 # Battery % for Zune HD (Project Lyra)
 
-**BETA.** Shows a live battery percentage under the stock status-bar battery icon on a jailbroken [Zune HD](https://en.wikipedia.org/wiki/Zune_HD) running [Project Lyra](https://github.com/project-lyra-zune/project-lyra). The percentage is hidden while the device is charging or on AC power, so only the stock battery icon remains. It also writes a once-a-minute battery log for drain comparisons.
+**BETA.** Shows a live battery percentage under the stock status-bar battery icon on a jailbroken [Zune HD](https://en.wikipedia.org/wiki/Zune_HD) running [Project Lyra](https://github.com/project-lyra-zune/project-lyra). The percentage is hidden while the device is charging or on AC power, so only the stock battery icon remains. While the screen is on, it also writes a once-a-minute battery log for drain comparisons. Sampling and logging stop while the display is off.
 
 This has been tested on **one** Zune HD running firmware **4.5.114**. Treat it as experimental. Other firmware versions are untested.
 
@@ -29,9 +29,9 @@ This mod uses **no Mods Settings rows**, so it does not consume any of Lyra's 24
 - When unplugged, draws a percentage such as `94%` under the battery icon on Now Playing, the media HUD, and the lock screen.
 - When charging or on AC, the overlay is empty and only the stock icon is shown. Unplugging brings the percentage back immediately.
 - If the firmware reports an unknown percentage, the mod can estimate one from battery voltage and show a trailing `~` (for example `72%~`). If there is no usable data while unplugged, it shows `--%`.
-- Writes a rotating UTC log every 60 seconds to `\Flash2\automation\mods\battery-pct\battery.log` (and `battery.log.1` after the file grows past 256 KB). It also logs on start and when charging state jumps.
+- While the screen is on, writes a rotating UTC log every 60 seconds to `\Flash2\automation\mods\battery-pct\battery.log` (and `battery.log.1` after the file grows past 256 KB). It also logs on start, when charging state jumps, and when the display turns off or on (`SCREEN off` / `SCREEN on resumed_after_s=…`). Sampling and the once-a-minute log stop while the display is off.
 
-The logger is designed to stay light: it waits on a power-notification queue with a 60-second timeout, does not vote for a higher CPU clock, and does not force the second core awake. The cost of logging once a minute has not been measured on hardware; a back-of-the-envelope estimate is well under 1% of a full discharge during playback, but treat that as an estimate only.
+The logger is designed to stay light: while the screen is on it waits on a power-notification queue with a 60-second timeout, and while the screen is off it does not sample or append periodic log lines. It does not vote for a higher CPU clock, does not force the second core awake, and does not flush the log after every sample. The cost of logging once a minute has not been measured on hardware; a back-of-the-envelope estimate is well under 1% of a full discharge during playback, but treat that as an estimate only.
 
 ## Risk and recovery
 
@@ -65,6 +65,11 @@ python3 project-lyra/tools/general/lyra-write-file.py --ip <device-ip>   enabled
 Then reboot with **Power + Back**. To delete the mod files as well, use `lyra-rmfile.py` / `lyra-rmdir.py` from the same tools directory.
 
 While Battery % is disabled or skipped (including in Safe Mode), the next boot composes the interface gems without `BattPct.xur`, so the extra label is not reattached.
+
+## Changelog
+
+- **1.0.2:** Stop sampling and logging while the screen is off, with no flush per sample. Resume immediately when the display comes back on.
+- **1.0.1:** Hide the status-bar percentage while charging or on AC power, leaving the stock battery icon. Logging every 60 seconds is unchanged.
 
 ## Building from source
 

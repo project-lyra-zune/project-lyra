@@ -174,6 +174,28 @@ int batt_format_start_line(const BattTime* t, const char* version,
     return finalize_fmt(n, buf, cap);
 }
 
+int batt_format_screen_off_line(const BattTime* t, int last_pct,
+                                char* buf, size_t cap) {
+    int n;
+    if (!t || !buf || cap == 0) return -1;
+    n = BATT_SNPRINTF(buf, cap,
+                      "%04d-%02d-%02dT%02d:%02d:%02dZ SCREEN off pct=%d\n",
+                      t->year, t->month, t->day, t->hour, t->minute, t->second,
+                      last_pct);
+    return finalize_fmt(n, buf, cap);
+}
+
+int batt_format_screen_on_line(const BattTime* t, unsigned int resumed_after_s,
+                               char* buf, size_t cap) {
+    int n;
+    if (!t || !buf || cap == 0) return -1;
+    n = BATT_SNPRINTF(buf, cap,
+                      "%04d-%02d-%02dT%02d:%02d:%02dZ SCREEN on resumed_after_s=%u\n",
+                      t->year, t->month, t->day, t->hour, t->minute, t->second,
+                      resumed_after_s);
+    return finalize_fmt(n, buf, cap);
+}
+
 int batt_format_fields_line(const BattTime* t, const BattRawStatus* r,
                             char* buf, size_t cap) {
     int n;
@@ -252,6 +274,23 @@ int batt_should_log(const BattLogState* st, const BattSample* s,
 
     if (reason_out) *reason_out = reason;
     return reason != NULL ? 1 : 0;
+}
+
+BattScreenAction batt_screen_action(BattScreenState previous, int display_on) {
+    if (previous == SCREEN_OFF)
+        return display_on > 0 ? BATT_SCREEN_RESUME : BATT_SCREEN_STAY_OFF;
+    return display_on == 0 ? BATT_SCREEN_ENTER_OFF : BATT_SCREEN_SAMPLE;
+}
+
+unsigned int batt_screen_off_seconds(unsigned int off_tick, unsigned int now_tick) {
+    return (now_tick - off_tick) / 1000U;
+}
+
+int batt_should_log_screen_sample(BattScreenAction action, const BattLogState* st,
+                                  const BattSample* s, unsigned int now_tick) {
+    return action == BATT_SCREEN_RESUME ||
+           (action == BATT_SCREEN_SAMPLE &&
+            batt_should_log(st, s, now_tick, BATT_LOG_PERIOD_MS, NULL));
 }
 
 void batt_log_state_record(BattLogState* st, const BattSample* s,

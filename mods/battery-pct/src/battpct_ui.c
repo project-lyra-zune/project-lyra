@@ -34,7 +34,7 @@
 
 #define LABEL_TRACK_MAX 8
 #define ALIVE_FRAGS_MAX 16
-#define UI_FALLBACK_MS  60000U
+#define UI_FALLBACK_MS  300000U
 
 /* Position relative to batteryIcon (24x8 at screen x=235..259, y=8..16 portrait;
  * x=442..466, y=8..16 landscape). Text box is 40x16 right-aligned: x=-16..+24
@@ -84,13 +84,13 @@ static DWORD g_alive_next = 0;
 
 /* Worker -> UI thread coordination. */
 static volatile LONG g_queued = 0;
-static volatile LONG g_scene_gen = 0;
 static volatile LONG g_fault_bits = 0;
 static volatile LONG g_inject_logged = 0;
 
 /* Shared IPC handle (read-only view of battpctd's state). */
 static HANDLE           g_ipc_map = NULL;
 static BattSharedState* g_ipc_view = NULL;
+static HANDLE           g_refresh_event = NULL;
 
 static const wchar_t* diag_log_path(void) {
     return g_is_servicesd
@@ -160,7 +160,7 @@ static void ensure_ipc_mapped(void) {
     }
 }
 
-static int read_ipc_snapshot(char* out, size_t cap, int* hidden_out) {
+static int read_ipc_snapshot(char* out, size_t cap) {
     int tries;
     ensure_ipc_mapped();
     if (!g_ipc_view || cap < 1) return 0;
@@ -172,7 +172,8 @@ static int read_ipc_snapshot(char* out, size_t cap, int* hidden_out) {
             int hidden;
             char tmp[16];
             LONG s2;
-            if (s1 <= 0 || (s1 & 1) != 0) return 0;
+            if (s1 <= 0) return 0;
+            if (s1 & 1) continue;
             magic = g_ipc_view->magic;
             ver = g_ipc_view->version;
             hidden = g_ipc_view->hidden;
@@ -181,7 +182,6 @@ static int read_ipc_snapshot(char* out, size_t cap, int* hidden_out) {
             if (s1 == s2 && magic == BATT_IPC_MAGIC && ver == BATT_IPC_VERSION) {
                 if (hidden) {
                     out[0] = '\0';
-                    if (hidden_out) *hidden_out = 1;
                     return 1;
                 }
                 if (tmp[0] != '\0') {
@@ -189,7 +189,6 @@ static int read_ipc_snapshot(char* out, size_t cap, int* hidden_out) {
                     for (i = 0; i + 1 < cap && i < sizeof(tmp) - 1 && tmp[i]; i++)
                         out[i] = tmp[i];
                     out[i] = '\0';
-                    if (hidden_out) *hidden_out = 0;
                     return 1;
                 }
             }
@@ -200,19 +199,10 @@ static int read_ipc_snapshot(char* out, size_t cap, int* hidden_out) {
     return 0;
 }
 
-static void read_display_text_ascii(char* out, size_t cap) {
-    int hidden = 0;
-    if (!out || cap == 0) return;
-    if (read_ipc_snapshot(out, cap, &hidden)) return;
-    /* Fallback if battpctd has not published yet: query CE directly. */
-    {
-        BattRawStatus raw;
-        BattSample sample;
-        batt_ce_query_power(&raw);
-        batt_resolve_sample(&raw, &sample);
-        if (batt_format_ui_ascii(&sample, out, cap) < 0)
-            out[0] = '\0';
-    }
+static void request_daemon_refresh(void) {
+    if (!g_refresh_event)
+        g_refresh_event = OpenEventW(EVENT_MODIFY_STATE, FALSE, BATT_IPC_EVT_REFRESH);
+    if (g_refresh_event) SetEvent(g_refresh_event);
 }
 
 static void widen_ascii(const char* src, wchar_t* dst, int cap) {
@@ -313,11 +303,11 @@ static void inject_into_scene(void* scene) {
         existing = NULL;
     }
     if (existing) {
-        read_display_text_ascii(atext, sizeof(atext));
+        if (!read_ipc_snapshot(atext, sizeof(atext))) atext[0] = '\0';
         widen_ascii(atext, wtext, 16);
         apply_text_to_label((DWORD)existing, wtext);
         track_label((DWORD)existing);
-        InterlockedIncrement(&g_scene_gen);
+        request_daemon_refresh();
         return;
     }
 
@@ -372,11 +362,11 @@ static void inject_into_scene(void* scene) {
         log_fault_once(2048, "XuiElementSetPosition");
     }
 
-    read_display_text_ascii(atext, sizeof(atext));
+    if (!read_ipc_snapshot(atext, sizeof(atext))) atext[0] = '\0';
     widen_ascii(atext, wtext, 16);
     apply_text_to_label((DWORD)lbl, wtext);
     track_label((DWORD)lbl);
-    InterlockedIncrement(&g_scene_gen);
+    request_daemon_refresh();
 
     if (InterlockedCompareExchange(&g_inject_logged, 1, 0) == 0) {
         diag_log("injected battPctText=0x%08lx under batt=0x%08lx text=[%s]",
@@ -409,7 +399,9 @@ static void ui_refresh_cb(void* ctx) {
     int     i, active = 0;
     (void)ctx;
 
-    read_display_text_ascii(atext, sizeof(atext));
+    /* Let a notification arriving during this callback queue another refresh. */
+    InterlockedExchange(&g_queued, 0);
+    if (!read_ipc_snapshot(atext, sizeof(atext))) return;
     widen_ascii(atext, wtext, 16);
 
     for (i = 0; i < LABEL_TRACK_MAX; i++) {
@@ -423,23 +415,18 @@ static void ui_refresh_cb(void* ctx) {
         active++;
     }
     InterlockedExchange(&g_active_labels, active);
-    InterlockedExchange(&g_queued, 0);
 }
 
 static DWORD WINAPI worker_thread(void* param) {
     HANDLE hEvt;
-    char   last_text[16];
-    LONG   last_gen = -1;
-    int    has_last = 0;
     (void)param;
 
-    last_text[0] = '\0';
     hEvt = CreateEventW(NULL, FALSE, FALSE,
                         g_is_servicesd ? BATT_IPC_EVT_SERVICESD : BATT_IPC_EVT_GEMSTONE);
 
     for (;;) {
         if (hEvt) {
-            if (WaitForSingleObject(hEvt, UI_FALLBACK_MS) == WAIT_FAILED) {
+            if (WaitForSingleObject(hEvt, INFINITE) == WAIT_FAILED) {
                 CloseHandle(hEvt);
                 hEvt = NULL;
                 Sleep(UI_FALLBACK_MS);
@@ -448,26 +435,11 @@ static DWORD WINAPI worker_thread(void* param) {
             Sleep(UI_FALLBACK_MS);
         }
 
-        if (InterlockedCompareExchange(&g_active_labels, 0, 0) <= 0) {
-            has_last = 0;
+        if (InterlockedCompareExchange(&g_active_labels, 0, 0) <= 0)
             continue;
-        }
-
-        {
-            char cur[16];
-            LONG cur_gen = InterlockedCompareExchange(&g_scene_gen, 0, 0);
-            read_display_text_ascii(cur, sizeof(cur));
-            if (has_last && cur_gen == last_gen && strcmp(last_text, cur) == 0)
-                continue;
-            if (InterlockedCompareExchange(&g_queued, 1, 0) == 0) {
-                if (lyra_ui_post(ui_refresh_cb, NULL) == 0) {
-                    memcpy(last_text, cur, sizeof(last_text));
-                    last_gen = cur_gen;
-                    has_last = 1;
-                } else {
-                    InterlockedExchange(&g_queued, 0);
-                }
-            }
+        if (InterlockedCompareExchange(&g_queued, 1, 0) == 0) {
+            if (lyra_ui_post(ui_refresh_cb, NULL) != 0)
+                InterlockedExchange(&g_queued, 0);
         }
     }
     return 0;

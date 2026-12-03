@@ -369,7 +369,7 @@ static void test_log_formatting(void) {
 
     n = batt_format_start_line(&t, BATT_MOD_VERSION, buf, sizeof(buf));
     CHECK(n > 0);
-    CHECK_STR(buf, "2026-12-01T17:03:05Z START battery-pct 1.0.1\n");
+    CHECK_STR(buf, "2026-12-01T17:03:05Z START battery-pct 1.0.2\n");
 
     memset(&raw, 0, sizeof(raw));
     raw.api_kind = BATT_API_EX2;
@@ -472,13 +472,62 @@ static int host_unlink(const void* path, void* ctx) {
     return unlink((const char*)path);
 }
 
+static void test_screen_state(void) {
+    BattTime t = { 2026, 12, 1, 17, 3, 5 };
+    BattSample sample = { 87, BATT_SRC_API, 87, 0, 0, 3912U, 1U };
+    BattLogState log = {0};
+    BattScreenAction action;
+    char buf[80];
+    unsigned int off_tick = 0xFFFFFC00U;
+    unsigned int resume_tick = 0x00000800U;
+
+    CHECK(batt_format_screen_off_line(&t, 87, buf, sizeof(buf)) > 0);
+    CHECK_STR(buf, "2026-12-01T17:03:05Z SCREEN off pct=87\n");
+    CHECK(batt_format_screen_off_line(&t, -1, buf, sizeof(buf)) > 0);
+    CHECK_STR(buf, "2026-12-01T17:03:05Z SCREEN off pct=-1\n");
+    CHECK(batt_format_screen_on_line(&t, 300, buf, sizeof(buf)) > 0);
+    CHECK_STR(buf, "2026-12-01T17:03:05Z SCREEN on resumed_after_s=300\n");
+    CHECK(batt_format_screen_off_line(&t, 87, buf, 8) == -1);
+    CHECK(batt_format_screen_on_line(&t, 300, buf, 8) == -1);
+    CHECK(batt_screen_off_seconds(1000U, 301000U) == 300U);
+    CHECK(batt_screen_off_seconds(off_tick, resume_tick) == 3U);
+
+    CHECK(batt_screen_action(SCREEN_ON, 1) == BATT_SCREEN_SAMPLE);
+    CHECK(batt_screen_action(SCREEN_ON, -1) == BATT_SCREEN_SAMPLE);
+    CHECK(batt_screen_action(SCREEN_OFF, -1) == BATT_SCREEN_STAY_OFF);
+    action = batt_screen_action(SCREEN_ON, 0);
+    CHECK(action == BATT_SCREEN_ENTER_OFF);
+    CHECK(!batt_should_log_screen_sample(action, &log, &sample, off_tick));
+    batt_log_state_record(&log, &sample, off_tick - 1000U);
+
+    action = batt_screen_action(SCREEN_OFF, 0);
+    CHECK(action == BATT_SCREEN_STAY_OFF);
+    sample.ac = 1;
+    sample.charging = 1;
+    CHECK(!batt_should_log_screen_sample(action, &log, &sample,
+                                         off_tick + BATT_LOG_PERIOD_MS));
+    sample.ac = 0;
+    sample.charging = 0;
+
+    action = batt_screen_action(SCREEN_OFF, 1);
+    CHECK(action == BATT_SCREEN_RESUME);
+    CHECK(!batt_should_log(&log, &sample, resume_tick, BATT_LOG_PERIOD_MS, NULL));
+    CHECK(batt_should_log_screen_sample(action, &log, &sample, resume_tick));
+    batt_log_state_record(&log, &sample, resume_tick);
+    action = batt_screen_action(SCREEN_ON, 1);
+    CHECK(!batt_should_log_screen_sample(action, &log, &sample,
+                                         resume_tick + BATT_LOG_PERIOD_MS - 1U));
+    CHECK(batt_should_log_screen_sample(action, &log, &sample,
+                                        resume_tick + BATT_LOG_PERIOD_MS));
+}
+
 static int host_rename(const void* src, const void* dst, void* ctx) {
     (void)ctx;
     return rename((const char*)src, (const char*)dst);
 }
 
 static void test_log_rotation(void) {
-    char tmpl[] = "/tmp/battpct_test_XXXXXX";
+    char tmpl[] = "battpct_test_XXXXXX";
     char* dir;
     char cur[256], bak[256];
     FILE* f;
@@ -544,6 +593,7 @@ int main(void) {
     test_hide_while_charging();
     test_log_formatting();
     test_logging_triggers();
+    test_screen_state();
     test_log_rotation();
 
     printf("batt_core tests: %d passed, %d failed\n", g_pass, g_fail);

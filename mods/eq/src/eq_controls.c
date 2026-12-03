@@ -4,6 +4,8 @@
 #include "lyra.h"
 
 #define RECHECK_MS 500u
+#define IDLE_RECHECK_MS 30000u
+#define IDLE_STATE_RECHECK_MS 5000u
 #define SETTINGS_FILE EQ_MOD_PATH L"settings.txt"
 #define SETTINGS_BACKUP EQ_MOD_PATH L"settings.bak"
 #define SETTINGS_TEMP EQ_MOD_PATH L"settings.tmp"
@@ -29,7 +31,7 @@ static EqSettings current;
 static volatile LONG published;
 static unsigned disk_word, disk_remapped, live_rows[EQ_SETTING_COUNT];
 static DWORD last_disk, last_state;
-static int started, have_disk, dirty, changed;
+static int started, have_disk, dirty, changed, idle;
 static unsigned bool_sync;
 static int attached, shown_status = -1;
 
@@ -234,6 +236,7 @@ void eq_controls_start(void)
     current = eq_settings_defaults;
     started = 1;
     have_disk = dirty = 0;
+    idle = 0;
     sync_settings();
     last_disk = last_state = now - RECHECK_MS;
     eq_controls_service();
@@ -242,8 +245,9 @@ void eq_controls_start(void)
 void eq_controls_service(void)
 {
     DWORD now = GetTickCount();
-    int periodic = now - last_state >= RECHECK_MS;
-    int check_disk = now - last_disk >= RECHECK_MS;
+    int idle_event = idle && changed;
+    int periodic = idle_event || now - last_state >= (idle ? IDLE_STATE_RECHECK_MS : RECHECK_MS);
+    int check_disk = idle_event || now - last_disk >= (idle ? IDLE_RECHECK_MS : RECHECK_MS);
     if (check_disk) {
         last_disk = now;
         load_settings();
@@ -283,6 +287,14 @@ void eq_controls_wait(DWORD milliseconds)
             changed = 1;
         }
     }
+}
+
+void eq_controls_set_idle(int is_idle)
+{
+    /* Save an active-pass change before stretching the next disk check. */
+    if (is_idle && !idle)
+        eq_controls_flush();
+    idle = is_idle;
 }
 
 void eq_controls_mode(int is_attached)

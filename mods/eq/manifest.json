@@ -1,7 +1,7 @@
 {
   "mod_id": "eq",
   "name": "EQ",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "JR Hari Nandha",
   "category": "Media",
   "experimental": true,
@@ -9,7 +9,7 @@
     "lyra.mod_runtime@2"
   ],
   "description": "BETA. Live headphone EQ for stock Zune HD playback, with five presets (including Crinacle-derived SM4 and HD599 targets), gain, leveller, crossfeed, and CPU / second-core options. Tested on one Zune HD running firmware 4.5.114.",
-  "changelog": "1.0.4: 19 Mods Settings rows so CPU 500, CPU 400 and Second core fit under Lyra's 24-row cap. Saved Loric selections fall back to SM4; Auto, -6 dB and +6 dB gain fall back to 0 dB. Includes @/eq-live.axf in the deployment payload.",
+  "changelog": "1.0.5: Goes idle when EQ is off or there has been no audio for 3 seconds, with no CPU vote and no per-minute logging. The first ~100 ms after resume may play unprocessed. Includes @/eq-live.axf in the deployment payload.",
   "persistent": [
     "settings.txt",
     "settings.bak"

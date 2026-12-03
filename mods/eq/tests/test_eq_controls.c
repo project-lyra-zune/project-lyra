@@ -30,6 +30,7 @@ static const char *const ids[SLOT_COUNT] = {
 static int slots[SLOT_COUNT];
 static DWORD now, error;
 static int event, pending, complete_move_fails, status, removed;
+static unsigned primary_reads, state_reads;
 
 static int withdrawn(unsigned i)
 {
@@ -67,6 +68,8 @@ HANDLE CreateFileW(const WCHAR *path, DWORD access, DWORD share, void *security,
                    DWORD mode, DWORD flags, HANDLE template)
 {
     struct FakeFile *file = file_at(path);
+    if (file == &files[MAIN] && access == GENERIC_READ)
+        ++primary_reads;
     (void)access; (void)share; (void)security; (void)flags; (void)template;
     if (mode == CREATE_ALWAYS) {
         file->present = 1;
@@ -160,6 +163,7 @@ DWORD WaitForSingleObject(HANDLE handle, DWORD duration)
 
 int lyra_state_get(const char *key)
 {
+    ++state_reads;
     return !strcmp(key, "status/eq/state") ? status : slots[slot(key)];
 }
 void lyra_state_set_setting(const char *key, int value)
@@ -251,6 +255,65 @@ static void test_withdrawn_profiles(void)
         rewritten[files[MAIN].size] = 0;
         assert(strstr(rewritten, cases[i].preset_line) && strstr(rewritten, cases[i].gain_line));
     }
+}
+
+static void test_idle_rechecks(void)
+{
+    unsigned reads, keys;
+    EqSettings saved;
+    eq_controls_start();
+    reads = primary_reads;
+    tap(GAIN_P3);
+    service_event();
+    assert(primary_reads == reads);
+    eq_controls_set_idle(1);
+    assert(primary_reads == reads + 1);
+    assert(eq_settings_parse(files[MAIN].text, files[MAIN].size, &saved));
+    assert(saved.value[EQ_SETTING_GAIN] == EQ_OUTPUT_PLUS_3);
+    pending = 0;
+    reads = primary_reads;
+    keys = state_reads;
+    eq_controls_wait(4999);
+    eq_controls_service();
+    assert(primary_reads == reads && state_reads == keys);
+    eq_controls_wait(1);
+    eq_controls_service();
+    assert(primary_reads == reads && state_reads == keys + 19);
+    eq_controls_wait(24999);
+    eq_controls_service();
+    assert(primary_reads == reads && state_reads == keys + 38);
+    eq_controls_wait(1);
+    eq_controls_service();
+    assert(primary_reads == ++reads && state_reads == keys + 38);
+
+    tap(MASTER);
+    assert(eq_controls_enabled() != slots[MASTER]);
+    {
+        DWORD before = now;
+        service_event();
+        assert(now == before && eq_controls_enabled() == slots[MASTER]);
+    }
+    assert(primary_reads == reads + 2 && state_reads > keys + 38);
+    assert(eq_settings_parse(files[MAIN].text, files[MAIN].size, &saved));
+    assert(saved.value[EQ_SETTING_MASTER] == (unsigned)slots[MASTER]);
+
+    /* An idle notification services external file changes in the same pass. */
+    edit("eq=1\npreset=hd599\n");
+    pending = 1;
+    reads = primary_reads;
+    service_event();
+    assert(primary_reads == reads + 1 && eq_controls_enabled() && slots[HD599]);
+
+    eq_controls_set_idle(0);
+    pending = 0;
+    reads = primary_reads;
+    keys = state_reads;
+    eq_controls_wait(499);
+    eq_controls_service();
+    assert(primary_reads == reads && state_reads == keys);
+    eq_controls_wait(1);
+    eq_controls_service();
+    assert(primary_reads == reads + 1 && state_reads == keys + 19);
 }
 
 int main(void)
@@ -416,6 +479,7 @@ int main(void)
     assert(slots[SECOND_CORE] && eq_settings_second_core(eq_controls_snapshot()));
 
     test_withdrawn_profiles();
-    puts("WinCE controls passed bool row, file edit, legacy profile, withdrawn profile migration, interrupted save, recovery and STOP checks");
+    test_idle_rechecks();
+    puts("WinCE controls passed row, profile, save, recovery, STOP and idle event/recheck tests");
     return 0;
 }

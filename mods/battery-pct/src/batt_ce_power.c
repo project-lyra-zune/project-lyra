@@ -1,7 +1,18 @@
 #include "batt_ce_power.h"
 
 #include <windows.h>
+#include <pm.h>
 #include <string.h>
+
+int batt_ce_display_on(void) {
+    CEDEVICE_POWER_STATE state;
+    const wchar_t* display = L"{24327589-6EEA-4fb7-B57E-3C8373CC1C46}\\DSP1:";
+
+    if (GetDevicePower((PVOID)display, POWER_NAME, &state) != ERROR_SUCCESS)
+        return -1;
+    if (state == D4) return 0;
+    return state >= D0 && state <= D3 ? 1 : -1;
+}
 
 void batt_ce_query_power(BattRawStatus* out) {
     SYSTEM_POWER_STATUS_EX2 st2;

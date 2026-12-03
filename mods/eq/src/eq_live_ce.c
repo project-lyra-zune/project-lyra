@@ -26,6 +26,9 @@ typedef unsigned char eq_u8;
 #define TRACE_SLOTS 64u
 #define POWER_POLL_MS 150u
 #define DSP_IDLE_MS 1500u
+#define IDLE_PARK_MS 3000u
+#define IDLE_POLL_MS 100u
+#define IDLE_LONG_WAIT_MS 5000u
 #define CPU_HOLD_IDLE_MS 4000u
 #define D0_RETRY_MS 5000u
 #define STOP_POLL_MS 1000u
@@ -72,7 +75,7 @@ static int resume_voted;
 static eq_u8 image[EQ_IMAGE_SIZE];
 static volatile EqLivePage *page;
 static volatile LONG worker_ready, dsp_ready;
-static volatile unsigned bypass_seq, activation;
+static volatile unsigned activation;
 static unsigned qpc_hz;
 static volatile unsigned worker_heartbeat;
 static const unsigned hist_limit[] = {4000, 8000, 12000, 16000, 24000, 34000, 38000};
@@ -488,33 +491,49 @@ static void sample_wifi(unsigned now)
     wifi_valid = 0;
 }
 
-static void power_context(const PowerSample *sample)
+static void log_screen(unsigned display)
+{
+    if (display <= D4)
+        metric(" screen_on=", display < D4);
+    else
+        log_str(&g_log, " screen_on=unknown");
+}
+
+static void power_context(const PowerSample *sample, int idle_enter)
 {
     unsigned i;
-    metric(" context_tick_ms=", sample->tick);
+    if (idle_enter) {
+        metric(" cpu_khz=", sample->cpu_khz);
+        log_screen(sample->display);
+        metric(" wifi_d=", sample->wifi);
+    } else {
+        metric(" context_tick_ms=", sample->tick);
+    }
     log_str(&g_log, " system=");
     for (i = 0; i < ARRAY_COUNT(sample->state) - 1 && sample->state[i]; ++i) {
         char c = (char)sample->state[i];
         log_raw(&g_log, &c, 1);
     }
+    if (idle_enter)
+        metric(" context_tick_ms=", sample->tick);
     hex_metric(" flags=", sample->system);
     metric(" backlight_flag=", sample->system == UNKNOWN_VALUE ? UNKNOWN_VALUE
            : (sample->system & POWER_STATE_BACKLIGHTON) != 0);
     metric(" display_d=", sample->display);
-    if (sample->display <= D4)
-        metric(" screen_on=", sample->display < D4);
-    else
-        log_str(&g_log, " screen_on=unknown");
+    if (!idle_enter)
+        log_screen(sample->display);
     metric(" cpu_d=", sample->cpu);
-    metric(" cpu_khz=", sample->cpu_khz);
-    metric(" wifi_d=", sample->wifi);
+    if (!idle_enter) {
+        metric(" cpu_khz=", sample->cpu_khz);
+        metric(" wifi_d=", sample->wifi);
+    }
     metric(" wifi_bytes=", sample->wifi_bytes);
     metric(" wifi_sample_age_ms=", sample->wifi_age_ms);
     metric(" pointer_down=", sample->input);
     hex_metric(" foreground=", sample->foreground);
 }
 
-static void sample_power(unsigned now)
+static const PowerSample *sample_power(unsigned now, int log_changes)
 {
     PowerSample *sample = &power_samples[power_count % TRACE_SLOTS];
     const PowerSample *previous = &power_samples[(power_count - 1) % TRACE_SLOTS];
@@ -535,15 +554,16 @@ static void sample_power(unsigned now)
     sample->tick = GetTickCount();
     sample->wifi_bytes = wifi_delta;
     sample->wifi_age_ms = wifi_valid ? sample->tick - wifi_tick : UNKNOWN_VALUE;
-    if (!power_count || sample->system != previous->system || sample->display != previous->display
+    if (log_changes && (!power_count || sample->system != previous->system || sample->display != previous->display
         || sample->cpu != previous->cpu || sample->wifi != previous->wifi
         || sample->foreground != previous->foreground || sample->input != previous->input
-        || wcscmp(sample->state, previous->state)) {
+        || wcscmp(sample->state, previous->state))) {
         log_str(&g_log, "power");
-        power_context(sample);
+        power_context(sample, 0);
         log_str(&g_log, "\r\n");
     }
     ++power_count;
+    return sample;
 }
 
 static void trace_context(unsigned tick)
@@ -552,7 +572,7 @@ static void trace_context(unsigned tick)
     for (i = 0; i < power_count && i < TRACE_SLOTS; ++i) {
         const PowerSample *sample = &power_samples[(power_count - 1 - i) % TRACE_SLOTS];
         if ((LONG)(tick - sample->tick) >= 0) {
-            power_context(sample);
+            power_context(sample, 0);
             return;
         }
     }
@@ -767,7 +787,6 @@ static void process_request(unsigned seq, unsigned now, unsigned elapsed)
     if (page->mode != EQ_LIVE_ON)
         goto done;
     eq_settings_render(eq_controls_snapshot(), &config, &mode);
-    bypass_seq = 0;
     /* CE can advance the stream even when AVP submits dry on a timeout. */
     if (!work.stream_seq || seq != next_seq || rate != work.stream.rate || elapsed > 200
         || discontinuities != work.discontinuities
@@ -792,10 +811,8 @@ static void process_request(unsigned seq, unsigned now, unsigned elapsed)
     measured = QueryPerformanceCounter(&copy_out) && measured;
     trace.pickup_us = page->pickup_seq == seq ? page->pickup_us : 0;
     if (mode == EQ_OUTPUT_DRY && eq_output_is_dry(&work.stream.app_output)
-        && work.stream.transition == EQ_STEADY) {
+        && work.stream.transition == EQ_STEADY)
         page->bypass_done_seq = seq;
-        bypass_seq = seq;
-    }
     work.stream_seq = seq;
     work.skipped_blocks = skips;
     work.discontinuities = discontinuities;
@@ -862,7 +879,7 @@ static DWORD WINAPI run_dsp(void *unused)
     last_block = GetTickCount();
     InterlockedExchange(&dsp_ready, 1);
     while (page->mode != EQ_LIVE_STOP) {
-        unsigned seq = page->request;
+        unsigned seq = page->request, mode = page->mode;
         ++worker_heartbeat;
         if (seq != page->complete) {
             unsigned now = GetTickCount();
@@ -872,28 +889,36 @@ static DWORD WINAPI run_dsp(void *unused)
                 resume_cpu_vote();
             process_request(seq, now, elapsed);
             last_block = now;
-        } else if (page->mode == EQ_LIVE_OFF) {
-            WaitForSingleObject(dsp_wake, 50);
-        } else {
+        } else if (mode == EQ_LIVE_OFF) {
+            WaitForSingleObject(dsp_wake, INFINITE);
+        } else if (mode == EQ_LIVE_ON) {
             Sleep(GetTickCount() - last_block >= DSP_IDLE_MS ? 5 : 1);
         }
     }
     return 0;
 }
 
-static void update_handoff_mode(int heard_audio)
+static void activate_handoffs(void)
 {
-    if (eq_controls_enabled()) {
-        if (page->mode == EQ_LIVE_OFF) {
-            ++activation;
-            page->mode = EQ_LIVE_ON;
-            SetEvent(dsp_wake);
-        }
-    } else if (page->mode == EQ_LIVE_ON) {
-        unsigned dry_seq = bypass_seq;
-        if (!heard_audio || (dry_seq && page->previous_applied == dry_seq))
-            page->mode = EQ_LIVE_OFF;
+    ++activation;
+    page->mode = EQ_LIVE_ON;
+    SetEvent(dsp_wake);
+}
+
+static void log_idle(unsigned now, int entering, const char *reason, unsigned idle_ms)
+{
+    const PowerSample *sample = sample_power(now, 0);
+    log_str(&g_log, entering ? "idle enter reason=" : "idle exit");
+    if (!entering) {
+        metric(" idle_ms=", idle_ms);
+        log_str(&g_log, " reason=");
     }
+    log_str(&g_log, reason);
+    if (entering)
+        metric(" idle_ms=", idle_ms);
+    power_context(sample, entering);
+    log_str(&g_log, "\r\n");
+    append_log();
 }
 
 static void run_live(HANDLE worker, int *logged_power_settings)
@@ -902,8 +927,9 @@ static void run_live(HANDLE worker, int *logged_power_settings)
     unsigned last_minute, last_write, last_health;
     unsigned last_heartbeat = 0, last_calls = 0, last_special = 0;
     unsigned last_mixer = 0, last_path = 0, last_changes = 0;
+    unsigned activity = 0, last_activity, parked_at = 0;
     PlaybackPower power = {0};
-    int heard_start = 0, removed = 0;
+    int heard_start = 0, removed = 0, parked = 0, was_enabled = 0;
 
     if (!CeSetThreadPriority(GetCurrentThread(), CONTROLLER_PRIORITY))
         metric("controller_priority_error=", GetLastError());
@@ -919,6 +945,7 @@ static void run_live(HANDLE worker, int *logged_power_settings)
     *logged_power_settings = -1;
     log_power_settings(logged_power_settings);
     boot = last_minute = last_stop = last_write = GetTickCount();
+    last_activity = boot;
     last_manifest = boot - MANIFEST_POLL_MS;
     power.last_poll = boot - POWER_POLL_MS;
     last_health = boot - 1000;
@@ -928,31 +955,86 @@ static void run_live(HANDLE worker, int *logged_power_settings)
     append_log();
 
     for (;;) {
-        int snapshot = 0, minute;
-        unsigned mixer = page->active_mixer, path = page->last_path, changes = page->mixer_changes;
+        int snapshot = 0, minute, enabled, active = 0;
+        unsigned mixer, path, changes, eligible = 0;
         int idle, power_sample_due;
-        unsigned mode = page->mode;
+        unsigned poll_stop = parked ? IDLE_LONG_WAIT_MS : STOP_POLL_MS;
+        unsigned poll_manifest = parked ? IDLE_LONG_WAIT_MS : MANIFEST_POLL_MS;
         now = GetTickCount();
-        if (now - last_manifest >= MANIFEST_POLL_MS) {
+        if (now - last_manifest >= poll_manifest) {
             last_manifest = now;
             removed = eq_mod_removed();
             if (removed)
                 break;
         }
-        if (now - last_stop >= STOP_POLL_MS) {
+        if (now - last_stop >= poll_stop) {
             last_stop = now;
             if (GetFileAttributesW(LIVE_PATH_W L".stop") != INVALID_FILE_ATTRIBUTES)
                 break;
         }
         eq_controls_service();
-        power_sample_due = service_playback_power(&power, now, page->eligible, mode == EQ_LIVE_ON);
-        log_power_settings(logged_power_settings);
-        update_handoff_mode(power.heard_audio);
-        if (mode == EQ_LIVE_ON && page->mode == EQ_LIVE_OFF)
-            service_playback_power(&power, now, page->eligible, 0);
+        enabled = eq_controls_enabled();
+        if (enabled) {
+            unsigned total = page->calls + page->special_calls;
+            eligible = page->eligible;
+            total += eligible;
+            active = total != activity;
+            if (active) {
+                activity = total;
+                last_activity = now;
+            }
+        }
+        if (parked && enabled && (active || !was_enabled)) {
+            parked = 0;
+            eq_controls_set_idle(0);
+            last_activity = last_minute = last_write = now;
+            activate_handoffs();
+            /* Keep the pre-park eligible count for the first power service. */
+            service_playback_power(&power, now, eligible, 1);
+            enable_resume_hint(&power);
+            log_power_settings(logged_power_settings);
+            log_idle(now, 0, was_enabled ? "audio" : "eq_on", now - parked_at);
+            power_sample_due = 0; /* The exit line already sampled power. */
+        } else if (parked || !enabled || (!power.heard_audio && now - last_activity >= IDLE_PARK_MS)) {
+            unsigned wait = enabled ? IDLE_POLL_MS : IDLE_LONG_WAIT_MS;
+            unsigned until_stop, until_manifest;
+            log_power_settings(logged_power_settings);
+            if (!parked) {
+                page->mode = EQ_LIVE_OFF;
+                disable_resume_hint();
+                power.voting |= resume_voted;
+                resume_voted = 0;
+                update_cpu_vote(&power, 0);
+                update_cpu_requirement(&power, now, 0);
+                power.heard_audio = 0;
+                parked = 1;
+                parked_at = now;
+                eq_controls_set_idle(1);
+                log_idle(now, 1, enabled ? "no_audio" : "eq_off", now - last_activity);
+            } else if (g_log.len) {
+                append_log(); /* A changed CPU or second-core setting. */
+            }
+            was_enabled = enabled;
+            until_stop = IDLE_LONG_WAIT_MS - (now - last_stop);
+            until_manifest = IDLE_LONG_WAIT_MS - (now - last_manifest);
+            if (wait > until_stop)
+                wait = until_stop;
+            if (wait > until_manifest)
+                wait = until_manifest;
+            eq_controls_wait(wait);
+            continue;
+        } else {
+            power_sample_due = service_playback_power(&power, now, eligible, page->mode == EQ_LIVE_ON);
+            log_power_settings(logged_power_settings);
+            if (page->mode == EQ_LIVE_OFF)
+                activate_handoffs();
+        }
         idle = !power.heard_audio || page->mode == EQ_LIVE_OFF;
         if (power_sample_due && !idle)
-            sample_power(now);
+            sample_power(now, 1);
+        mixer = page->active_mixer;
+        path = page->last_path;
+        changes = page->mixer_changes;
         if (g_log.len >= EQ_LOG_BUF_CAP / 2)
             append_log();
         if ((!idle && (now - last_health >= 1000 || path != last_path))
@@ -981,7 +1063,7 @@ static void run_live(HANDLE worker, int *logged_power_settings)
             metric(" ring_steps=", page->ring_steps);
             metric(" alt_ring_steps=", page->alt_ring_steps);
             if (power_count)
-                power_context(&power_samples[(power_count - 1) % TRACE_SLOTS]);
+                power_context(&power_samples[(power_count - 1) % TRACE_SLOTS], 0);
             log_str(&g_log, "\r\n");
             last_health = now;
             last_mixer = mixer;
@@ -1025,8 +1107,10 @@ static void run_live(HANDLE worker, int *logged_power_settings)
         FreeLibrary(ip_helper);
     if (!removed) {
         eq_controls_flush();
-        drain_traces(GetTickCount());
-        stats(worker, GetTickCount() - boot, 1);
+        if (!parked) {
+            drain_traces(GetTickCount());
+            stats(worker, GetTickCount() - boot, 1);
+        }
         log_str(&g_log, "STOP EQ disabled; AVP restores stock callbacks on next publish\r\n");
         append_log();
     }
@@ -1245,7 +1329,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR command, int 
         append_log_batch(1);
         goto exit;
     }
-    log_str(&g_log, "eqd: 1.0.4 starting: stock AVP headphone publish -> CE ARM11 DSP -> stock DMA\r\n");
+    log_str(&g_log, "eqd: 1.0.5 starting: stock AVP headphone publish -> CE ARM11 DSP -> stock DMA\r\n");
     append_log();
     if (GetFileAttributesW(LIVE_PATH_W L".stop") != INVALID_FILE_ATTRIBUTES)
         goto stopped;

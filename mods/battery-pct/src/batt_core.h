@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define BATT_MOD_VERSION    "1.0.1"
+#define BATT_MOD_VERSION    "1.0.2"
 #define BATT_LOG_MAX_BYTES  262144UL   /* 256 KB */
 #define BATT_LOG_PERIOD_MS  60000U     /* 60 s normal logging cadence */
 #define BATT_JUMP_THRESHOLD 2          /* immediate log on >= 2% jump */
@@ -77,6 +77,19 @@ typedef struct {
     unsigned int last_log_tick;
 } BattLogState;
 
+typedef enum { SCREEN_ON, SCREEN_OFF } BattScreenState;
+
+typedef enum {
+    BATT_SCREEN_SAMPLE,
+    BATT_SCREEN_ENTER_OFF,
+    BATT_SCREEN_STAY_OFF,
+    BATT_SCREEN_RESUME
+} BattScreenAction;
+
+/* An unknown display read (-1) retains the previous screen state. */
+BattScreenAction batt_screen_action(BattScreenState previous, int display_on);
+unsigned int batt_screen_off_seconds(unsigned int off_tick, unsigned int now_tick);
+
 /* Estimate Li-ion state of charge (0..100) from cell voltage in mV using a
  * piecewise-linear single-cell 3.7V/4.2V open-circuit discharge curve.
  * Returns -1 if mv is 0 or outside the plausible single-cell range (2500..4600 mV). */
@@ -106,6 +119,10 @@ int batt_format_ui_ascii(const BattSample* sample, char* buf, size_t cap);
  * Returns length written (excluding NUL), or -1 on error. */
 int batt_format_start_line(const BattTime* t, const char* version,
                            char* buf, size_t cap);
+int batt_format_screen_off_line(const BattTime* t, int last_pct,
+                                char* buf, size_t cap);
+int batt_format_screen_on_line(const BattTime* t, unsigned int resumed_after_s,
+                               char* buf, size_t cap);
 int batt_format_fields_line(const BattTime* t, const BattRawStatus* raw,
                             char* buf, size_t cap);
 int batt_format_sample_line(const BattTime* t, const BattSample* sample,
@@ -117,6 +134,11 @@ int batt_format_sample_line(const BattTime* t, const BattSample* sample,
 int batt_should_log(const BattLogState* st, const BattSample* s,
                     unsigned int now_tick, unsigned int period_ms,
                     const char** reason_out);
+
+/* Off wakes never log samples. The resume sample starts a new log period
+ * when the caller records it with batt_log_state_record. */
+int batt_should_log_screen_sample(BattScreenAction action, const BattLogState* st,
+                                  const BattSample* s, unsigned int now_tick);
 
 /* Update BattLogState after writing a sample line. */
 void batt_log_state_record(BattLogState* st, const BattSample* s,

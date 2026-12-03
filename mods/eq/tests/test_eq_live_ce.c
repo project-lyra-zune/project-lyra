@@ -10,6 +10,14 @@ static EqSettings settings;
 static unsigned tick, hint_duration, hint_khz, hint_count, requirement_count, release_count;
 static int registered, held, finish_resume_on_sleep;
 static unsigned power_error, d0_attempts;
+static int worker, wake, log_file;
+static unsigned wake_count, join_count, worker_queries, log_opens, log_writes, log_size;
+static unsigned stop_checks, manifest_checks, stats_intervals;
+static char live_log[32768];
+static int wake_pending, controls_idle, stop_requested;
+static int worker_script;
+static unsigned infinite_waits, sleep_1, sleep_5;
+static void (*controller_wait)(DWORD);
 
 unsigned eq_controls_snapshot(void)
 {
@@ -27,7 +35,36 @@ int eq_controls_enabled(void)
 BOOL SetEvent(HANDLE event)
 {
     assert(event == dsp_wake);
+    assert(page->mode == EQ_LIVE_ON || page->mode == EQ_LIVE_STOP);
+    ++wake_count;
+    wake_pending = 1;
     return TRUE;
+}
+
+DWORD WaitForSingleObject(HANDLE handle, DWORD duration)
+{
+    if (handle == dsp_wake) {
+        assert(worker_script && duration == INFINITE && page->mode == EQ_LIVE_OFF);
+        assert(!wake_pending);
+        if (++infinite_waits == 1)
+            activate_handoffs();
+        else {
+            page->mode = EQ_LIVE_STOP;
+            SetEvent(dsp_wake);
+        }
+        assert(wake_pending);
+        wake_pending = 0;
+        return WAIT_OBJECT_0;
+    }
+    assert(handle == &worker);
+    if (duration == INFINITE) {
+        assert(page->mode == EQ_LIVE_STOP && wake_pending);
+        ++join_count;
+        return WAIT_OBJECT_0;
+    }
+    assert(duration == 0);
+    ++worker_queries;
+    return WAIT_TIMEOUT;
 }
 
 LONG InterlockedExchange(volatile LONG *target, LONG value)
@@ -70,19 +107,98 @@ void eq_live_copy(volatile unsigned *dst, const volatile unsigned *src)
 
 int WriteFile(HANDLE file, const void *data, DWORD size, DWORD *written, void *overlap)
 {
-    (void)file;
-    (void)data;
-    (void)size;
-    (void)written;
-    (void)overlap;
-    assert(0);
-    return FALSE;
+    assert(file == &log_file && !overlap && log_size + size < sizeof(live_log));
+    memcpy(live_log + log_size, data, size);
+    log_size += size;
+    live_log[log_size] = 0;
+    *written = size;
+    ++log_writes;
+    return TRUE;
 }
 
 int FlushFileBuffers(HANDLE file)
 {
     (void)file;
     assert(0);
+    return FALSE;
+}
+
+HANDLE CreateFileW(const WCHAR *path, DWORD access, DWORD share, void *security,
+                   DWORD mode, DWORD flags, HANDLE template)
+{
+    assert(!wcscmp(path, LIVE_PATH_W L".log") && access == GENERIC_WRITE);
+    assert(share == FILE_SHARE_READ && !security && mode == OPEN_ALWAYS);
+    assert(flags == FILE_ATTRIBUTE_NORMAL && !template);
+    ++log_opens;
+    return &log_file;
+}
+
+DWORD SetFilePointer(HANDLE file, LONG distance, LONG *high, DWORD method)
+{
+    assert(file == &log_file && !distance && !high && method == FILE_END);
+    return log_size;
+}
+
+int CloseHandle(HANDLE handle)
+{
+    assert(handle == &log_file || handle == &worker || handle == dsp_wake);
+    return TRUE;
+}
+
+int DeleteFileW(const WCHAR *path) { (void)path; assert(0); return FALSE; }
+int MoveFileW(const WCHAR *from, const WCHAR *to) { (void)from; (void)to; assert(0); return FALSE; }
+
+int eq_mod_removed(void) { ++manifest_checks; return 0; }
+DWORD GetFileAttributesW(const WCHAR *path)
+{
+    assert(!wcscmp(path, LIVE_PATH_W L".stop"));
+    ++stop_checks;
+    return stop_requested ? FILE_ATTRIBUTE_NORMAL : INVALID_FILE_ATTRIBUTES;
+}
+
+void eq_controls_service(void) {}
+void eq_controls_flush(void) {}
+void eq_controls_set_idle(int value)
+{
+    assert(value != controls_idle);
+    controls_idle = value;
+}
+void eq_controls_mode(int value) { assert(value == 1 || value == -1); }
+void eq_controls_wait(DWORD duration) { controller_wait(duration); }
+
+HANDLE GetCurrentThread(void) { return NULL; }
+BOOL CeSetThreadPriority(HANDLE thread, int priority)
+{
+    assert(!thread && priority == CONTROLLER_PRIORITY);
+    return TRUE;
+}
+int CeGetThreadPriority(HANDLE thread) { assert(!thread); return CONTROLLER_PRIORITY; }
+HMODULE LoadLibraryW(const WCHAR *name) { assert(!wcscmp(name, L"iphlpapi.dll")); return NULL; }
+BOOL FreeLibrary(HMODULE module) { (void)module; assert(0); return FALSE; }
+void (*GetProcAddressW(HMODULE module, const WCHAR *name))(void)
+{
+    (void)module; (void)name; assert(0); return NULL;
+}
+short GetAsyncKeyState(int key) { assert(key == VK_LBUTTON); return 0; }
+HANDLE GetForegroundWindow(void) { return NULL; }
+DWORD GetDevicePower(PVOID name, DWORD flags, CEDEVICE_POWER_STATE *state)
+{
+    assert(name && flags == POWER_NAME);
+    *state = D4;
+    return ERROR_SUCCESS;
+}
+DWORD GetSystemPowerState(WCHAR *state, DWORD count, DWORD *flags)
+{
+    assert(count >= 3);
+    wcscpy(state, L"on");
+    *flags = POWER_STATE_BACKLIGHTON;
+    return ERROR_SUCCESS;
+}
+BOOL GetThreadTimes(HANDLE handle, FILETIME *created, FILETIME *exited,
+                    FILETIME *kernel, FILETIME *user)
+{
+    assert(handle == &worker && created && exited && kernel && user);
+    ++stats_intervals;
     return FALSE;
 }
 
@@ -115,6 +231,20 @@ static unsigned busy_hint(void *session, unsigned clock, unsigned client,
 
 void Sleep(DWORD duration)
 {
+    if (worker_script) {
+        assert(page->mode == EQ_LIVE_ON);
+        assert(duration == 1 || duration == 5);
+        if (duration == 1)
+            ++sleep_1;
+        else
+            ++sleep_5;
+        tick += duration;
+        if (tick <= 400 && tick % 40 == 0)
+            ++mailbox.request;
+        if (tick == 1910)
+            mailbox.mode = EQ_LIVE_OFF;
+        return;
+    }
     assert(duration == 1 && finish_resume_on_sleep && resume_hint_state == RESUME_BUSY);
     assert(eq_settings_cpu(eq_controls_snapshot()) == EQ_CPU_400);
     finish_resume_on_sleep = 0;
@@ -176,7 +306,7 @@ static void test_stream_restarts(void)
     for (i = 0; i < EQ_LIVE_FRAMES * 2; ++i)
         mailbox.dry_pcm.samples[i] = (short)(11000 - (int)(i % 300) * 60);
 
-    update_handoff_mode(1);
+    activate_handoffs();
     assert(mailbox.mode == EQ_LIVE_ON && activation == 1);
     render(1, 0);
     assert(work.stream.transition == EQ_WARMING);
@@ -210,17 +340,13 @@ static void test_stream_restarts(void)
     assert(work.stream.transition == EQ_STEADY);
     assert(work.stream.paths[work.stream.active].config.preset == EQ_LORIC_GENTLE);
 
-    /* Bypass waits for DMA acceptance of the fully dry slot. */
+    /* The worker still marks a fully dry render if a toggle races a request. */
     settings.value[EQ_SETTING_MASTER] = 0;
     render(7, 46);
-    assert(bypass_seq == 7 && mailbox.bypass_done_seq == 7);
-    update_handoff_mode(1);
-    assert(mailbox.mode == EQ_LIVE_ON);
-    mailbox.previous_applied = 7;
-    update_handoff_mode(1);
-    assert(mailbox.mode == EQ_LIVE_OFF);
+    assert(mailbox.bypass_done_seq == 7);
+    mailbox.mode = EQ_LIVE_OFF;
     settings.value[EQ_SETTING_MASTER] = 1;
-    update_handoff_mode(1);
+    activate_handoffs();
     assert(mailbox.mode == EQ_LIVE_ON && activation == 2);
     render(8, 46);
     assert(work.stream.transition == EQ_WARMING && work.stream.warm_left == EQ_BLOCK_FRAMES);
@@ -238,9 +364,7 @@ static void test_stream_restarts(void)
     mailbox.rate = 48000;
     render(14, 46);
     assert(work.stream.rate == 48000 && work.stream.warm_left == EQ_BLOCK_FRAMES);
-    settings.value[EQ_SETTING_MASTER] = 0;
-    update_handoff_mode(0);
-    assert(mailbox.mode == EQ_LIVE_OFF && mailbox.bypass_done_seq == 0);
+    assert(mailbox.bypass_done_seq == 0);
 }
 
 static void test_playback_power(void)
@@ -415,6 +539,193 @@ static void test_inflight_resume(void)
     release_power(&power);
 }
 
+static void publish_audio(void)
+{
+    ++mailbox.special_calls;
+    ++mailbox.eligible;
+}
+
+static void reset_live_test(void)
+{
+    assert(!held && !registered && !hint_duration);
+    memset(&mailbox, 0, sizeof(mailbox));
+    dsp_wake = &wake;
+    worker_ready = dsp_ready = 1;
+    tick = hint_count = requirement_count = release_count = d0_attempts = 0;
+    activation = wake_count = join_count = worker_queries = 0;
+    stop_checks = manifest_checks = stats_intervals = 0;
+    g_log.len = log_size = log_opens = log_writes = 0;
+    wake_pending = controls_idle = stop_requested = 0;
+    settings = eq_settings_defaults;
+}
+
+static void test_worker_waits(void)
+{
+    reset_live_test();
+    mailbox.rate = 44100;
+    worker_script = 1;
+    assert(run_dsp(NULL) == 0);
+    worker_script = 0;
+    assert(infinite_waits == 2 && wake_count == 2 && !wake_pending);
+    assert(mailbox.mode == EQ_LIVE_STOP && mailbox.request == 10 && mailbox.complete == 10);
+    /* EQ 1.0.4 sleeps once per simulated millisecond up to 1.5 s after the
+       last block, then twice for 5 ms over the rest of this ON window. */
+    assert(sleep_1 == 1900 && sleep_5 == 2 && hint_count == 0 && d0_attempts == 0);
+}
+
+static void playing_wait(DWORD duration)
+{
+    assert(!controls_idle && mailbox.mode == EQ_LIVE_ON);
+    if (!tick) {
+        assert(duration == 250);
+    } else {
+        assert(duration == 10 && held && hint_duration == CPU_VOTE_MS);
+        if (tick == 1240) {
+            /* EQ 1.0.4's first 100 playing passes, from tick 250 to 1240. */
+            assert(hint_count == 7 && d0_attempts == 1 && requirement_count == 1);
+            assert(worker_queries == 2 && stats_intervals == 0 && wake_count == 1);
+            stop_requested = 1;
+        }
+    }
+    publish_audio();
+    tick += duration;
+}
+
+static void run_controller(void (*wait)(DWORD))
+{
+    int logged_power_settings = -1;
+    controller_wait = wait;
+    run_live(&worker, &logged_power_settings);
+    assert(mailbox.mode == EQ_LIVE_STOP && join_count == 1);
+    assert(!held && !registered && !hint_duration && log_opens == log_writes);
+}
+
+static unsigned occurrences(const char *needle)
+{
+    unsigned count = 0;
+    const char *line = live_log;
+    while ((line = strstr(line, needle)) != NULL) {
+        ++count;
+        line += strlen(needle);
+    }
+    return count;
+}
+
+static unsigned entry_tick, idle_opens, idle_hints, idle_attempts, idle_wakes;
+static unsigned entry_stop_checks, entry_manifest_checks;
+static int resumed;
+
+static void verify_quiet_wait(void)
+{
+    assert(controls_idle && mailbox.mode == EQ_LIVE_OFF);
+    assert(!held && !hint_duration && resume_hint_state == RESUME_DISABLED);
+    if (!entry_tick) {
+        entry_tick = tick + 1;
+        idle_opens = log_opens;
+        idle_hints = hint_count;
+        idle_attempts = d0_attempts;
+        idle_wakes = wake_count;
+        entry_stop_checks = stop_checks;
+        entry_manifest_checks = manifest_checks;
+    }
+    assert(hint_count == idle_hints && d0_attempts == idle_attempts && wake_count == idle_wakes);
+    assert(log_opens == idle_opens && log_writes == idle_opens && stats_intervals == 0);
+}
+
+static void idle_audio_wait(DWORD duration)
+{
+    if (controls_idle) {
+        verify_quiet_wait();
+        assert(entry_tick == 250 + IDLE_PARK_MS + 1 && release_count == 1);
+        assert(duration > 0 && duration <= IDLE_POLL_MS);
+        /* No maintenance I/O during the initial parked polls. */
+        if (tick < 7000)
+            assert(stop_checks == entry_stop_checks && manifest_checks == entry_manifest_checks);
+        if (tick - (entry_tick - 1) >= 65000) {
+            assert(stop_checks - entry_stop_checks == 13);
+            assert(manifest_checks - entry_manifest_checks == 13);
+            ++mailbox.mixer_changes;
+            publish_audio();
+            resumed = 1;
+        }
+    } else if (resumed) {
+        assert(mailbox.mode == EQ_LIVE_ON && activation == 2 && wake_count == idle_wakes + 1);
+        assert(duration == 10 && held && hint_duration == CPU_VOTE_MS);
+        if (!stop_requested) {
+            assert(hint_count == idle_hints + 1 && d0_attempts == idle_attempts + 1);
+            assert(strstr(live_log, " reason=audio context_tick_ms=") && log_opens == idle_opens + 1);
+            stop_requested = 1;
+        }
+        publish_audio();
+    } else {
+        assert(tick < 250 + IDLE_PARK_MS);
+        if (!tick)
+            publish_audio();
+    }
+    tick += duration;
+}
+
+static int enable_while_parked;
+
+static void disabled_wait(DWORD duration)
+{
+    if (controls_idle) {
+        verify_quiet_wait();
+        assert(duration == IDLE_LONG_WAIT_MS && !idle_hints && !idle_attempts && !idle_wakes);
+        assert(stop_checks == tick / IDLE_LONG_WAIT_MS);
+        /* Initial manifest check and two log guards, then five-second checks. */
+        assert(manifest_checks == 3 + tick / IDLE_LONG_WAIT_MS);
+        publish_audio(); /* OFF and no-preset cases ignore live counter changes. */
+        if (tick == 65000) {
+            if (enable_while_parked) {
+                settings.value[EQ_SETTING_MASTER] = 1;
+                return; /* The settings event interrupts the long wait. */
+            }
+            stop_requested = 1;
+        }
+    } else {
+        assert(enable_while_parked && tick >= 65000 && duration == 10);
+        assert(activation == 1 && wake_count == 1 && held && hint_duration == CPU_VOTE_MS);
+        if (!stop_requested) {
+            assert(tick == 65000 && hint_count == 1 && d0_attempts == 1);
+            stop_requested = 1;
+        }
+    }
+    tick += duration;
+}
+
+static void test_controller_waits(void)
+{
+    reset_live_test();
+    run_controller(playing_wait);
+    assert(!strstr(live_log, "idle ") && release_count == 1 && stats_intervals == 1);
+
+    reset_live_test();
+    run_controller(idle_audio_wait);
+    assert(occurrences("idle enter reason=no_audio idle_ms=3000") == 1);
+    assert(occurrences("idle exit ") == 1 && occurrences(" reason=audio ") == 1);
+    assert(strstr(live_log, "idle_ms=3000 cpu_khz=4294967295 screen_on=0 wifi_d=4 system=on"));
+    assert(occurrences("interval_ms=") == 1); /* Active STOP only. */
+
+    reset_live_test();
+    entry_tick = 0;
+    enable_while_parked = 1;
+    settings.value[EQ_SETTING_MASTER] = 0;
+    run_controller(disabled_wait);
+    assert(occurrences("idle enter reason=eq_off idle_ms=0") == 1);
+    assert(occurrences("idle exit idle_ms=65000 reason=eq_on") == 1);
+
+    reset_live_test();
+    entry_tick = 0;
+    enable_while_parked = 0;
+    settings.value[EQ_SETTING_PRESET] = 0;
+    run_controller(disabled_wait);
+    assert(occurrences("idle enter reason=eq_off idle_ms=0") == 1);
+    assert(occurrences("idle exit ") == 0 && occurrences("elapsed_ms=") == 0);
+    assert(occurrences("STOP EQ disabled") == 1 && log_opens == idle_opens + 1);
+    assert(wake_count == 1 && !hint_count && !d0_attempts);
+}
+
 int main(void)
 {
     page = &mailbox;
@@ -426,6 +737,8 @@ int main(void)
     test_power_modes();
     test_power_toggles();
     test_inflight_resume();
-    puts("live CE continuity, warm starts, bypass, playback power and independent power settings checks passed");
+    test_worker_waits();
+    test_controller_waits();
+    puts("live CE continuity, playback power, golden polling, park/resume, log and STOP checks passed");
     return 0;
 }

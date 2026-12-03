@@ -1,13 +1,13 @@
 /* battpctd.exe - Low-power battery logger & IPC publisher for Zune HD (Project Lyra).
  *
- * Logs UTC battery samples to \Flash2\automation\mods\battery-pct\battery.log
+ * While the display is on, logs UTC battery samples to \Flash2\automation\mods\battery-pct\battery.log
  * every 60 seconds (and immediately on charging-state change or >= 2% jump),
  * rotating to battery.log.1 when > 256 KB. Publishes the latest formatted %
  * string to a shared memory block for battpct_ui.dll (gemstone & servicesd).
  *
  * Low-power design: no busy loops, no CPU clock votes, no power requirements.
- * Blocks on WinCE RequestPowerNotifications msgqueue with a 60 s timeout
- * (falling back to 30 s Sleep if power notifications are unavailable).
+ * Waits on power notifications and scene refresh requests. While the display
+ * is off, the five-minute timeout only rechecks its device power state.
  */
 
 #include <windows.h>
@@ -29,6 +29,7 @@
 
 #define FALLBACK_POLL_MS 30000U
 #define MIN_WAIT_MS       1000U
+#define SCREEN_OFF_RECHECK_MS 300000U
 
 typedef struct {
     HANDLE           hMap;
@@ -59,28 +60,24 @@ static int ce_rename_file(const void* src, const void* dst, void* ctx) {
     return MoveFileW((const wchar_t*)src, (const wchar_t*)dst) ? 0 : -1;
 }
 
-static void append_log_line(const char* line, int len) {
+static void append_log_line(const char* line, int len, int screen_on) {
     HANDLE h;
     DWORD sz, written;
 
     if (!line || len <= 0) return;
-    ensure_log_dir();
+    if (screen_on) ensure_log_dir();
 
     h = CreateFileW(LOG_PATH, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    NULL, screen_on ? OPEN_ALWAYS : OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
 
-    sz = GetFileSize(h, NULL);
-    if (sz != 0xFFFFFFFFUL && batt_needs_rotation((unsigned long)sz, BATT_LOG_MAX_BYTES)) {
-        CloseHandle(h);
-        if (batt_rotate_log_ops((unsigned long)sz, BATT_LOG_MAX_BYTES,
-                                LOG_PATH, LOG_BAK_PATH,
-                                ce_delete_file, ce_rename_file, NULL) == 1) {
-            h = CreateFileW(LOG_PATH, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (h == INVALID_HANDLE_VALUE) return;
-        } else {
-            /* Rotation failed; reopen and append anyway so data is not silently lost. */
+    if (screen_on) {
+        sz = GetFileSize(h, NULL);
+        if (sz != INVALID_FILE_SIZE && batt_needs_rotation(sz, BATT_LOG_MAX_BYTES)) {
+            CloseHandle(h);
+            (void)batt_rotate_log_ops(sz, BATT_LOG_MAX_BYTES, LOG_PATH, LOG_BAK_PATH,
+                                      ce_delete_file, ce_rename_file, NULL);
             h = CreateFileW(LOG_PATH, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             if (h == INVALID_HANDLE_VALUE) return;
@@ -90,7 +87,6 @@ static void append_log_line(const char* line, int len) {
     SetFilePointer(h, 0, NULL, FILE_END);
     written = 0;
     WriteFile(h, line, (DWORD)len, &written, NULL);
-    FlushFileBuffers(h);
     CloseHandle(h);
 }
 
@@ -112,7 +108,7 @@ static void ipc_init(DaemonIpc* ipc) {
 }
 
 static void ipc_publish(DaemonIpc* ipc, const BattSample* s, DWORD now_tick) {
-    char text[16];
+    char text[16] = {0};
     int hidden;
     int changed;
 
@@ -167,6 +163,47 @@ static void drain_power_queue(HANDLE hMsgQ) {
     }
 }
 
+static int wait_for_wake(BattScreenState screen, const BattLogState* log_state,
+                         HANDLE* msg_queue, HANDLE* power_notif, HANDLE* refresh) {
+    HANDLE handles[2];
+    DWORD count = 0;
+    DWORD wait_ms = SCREEN_OFF_RECHECK_MS;
+    DWORD result;
+
+    if (screen == SCREEN_ON) {
+        DWORD elapsed;
+        if (!*msg_queue) {
+            Sleep(FALLBACK_POLL_MS);
+            return 0;
+        }
+        elapsed = GetTickCount() - (DWORD)log_state->last_log_tick;
+        wait_ms = elapsed < BATT_LOG_PERIOD_MS ? BATT_LOG_PERIOD_MS - elapsed : 0;
+        if (wait_ms < MIN_WAIT_MS) wait_ms = MIN_WAIT_MS;
+    }
+
+    if (*msg_queue) handles[count++] = *msg_queue;
+    if (*refresh) handles[count++] = *refresh;
+    if (count == 0) {
+        Sleep(wait_ms);
+        return 0;
+    }
+
+    result = WaitForMultipleObjects(count, handles, FALSE, wait_ms);
+    if (result == WAIT_FAILED) {
+        if (*msg_queue) {
+            StopPowerNotifications(*power_notif);
+            CloseMsgQueue(*msg_queue);
+            *power_notif = NULL;
+            *msg_queue = NULL;
+        } else {
+            CloseHandle(*refresh);
+            *refresh = NULL;
+        }
+        return 0;
+    }
+    return *msg_queue && result == WAIT_OBJECT_0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     HANDLE       hMutex;
     DaemonIpc    ipc;
@@ -179,6 +216,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     DWORD        now_tick;
     HANDLE       hMsgQ = NULL;
     HANDLE       hPowerNotif = NULL;
+    HANDLE       hRefresh;
+    BattScreenState screen = SCREEN_ON;
+    unsigned int off_tick = 0;
+    int          last_pct = -1;
+    int          queue_ready = 0;
 
     (void)hInst; (void)hPrev; (void)lpCmd; (void)nShow;
 
@@ -191,25 +233,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     memset(&log_state, 0, sizeof(log_state));
     ipc_init(&ipc);
 
-    /* Startup banner + one-time raw FIELDS dump + initial sample. */
-    batt_ce_utc_now(&now_utc);
-    len = batt_format_start_line(&now_utc, BATT_MOD_VERSION, line, sizeof(line));
-    if (len > 0) append_log_line(line, len);
+    hRefresh = CreateEventW(NULL, FALSE, FALSE, BATT_IPC_EVT_REFRESH);
 
-    batt_ce_query_power(&raw);
-    now_tick = GetTickCount();
-    batt_ce_utc_now(&now_utc);
-    len = batt_format_fields_line(&now_utc, &raw, line, sizeof(line));
-    if (len > 0) append_log_line(line, len);
-
-    batt_resolve_sample(&raw, &sample);
-    ipc_publish(&ipc, &sample, now_tick);
-    len = batt_format_sample_line(&now_utc, &sample, line, sizeof(line));
-    if (len > 0) append_log_line(line, len);
-    batt_log_state_record(&log_state, &sample, (unsigned int)now_tick);
-
-    /* Optional event-driven wakeup for immediate AC/charging/battery-info changes.
-     * If unavailable, we simply fall back to a 30 s sleep-based poll. */
     {
         MSGQUEUEOPTIONS opt;
         memset(&opt, 0, sizeof(opt));
@@ -221,7 +246,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
         hMsgQ = CreateMsgQueue(NULL, &opt);
         if (hMsgQ) {
             hPowerNotif = RequestPowerNotifications(
-                hMsgQ, PBT_POWERINFOCHANGE | PBT_POWERSTATUSCHANGE | PBT_TRANSITION);
+                hMsgQ, PBT_POWERINFOCHANGE | PBT_POWERSTATUSCHANGE | PBT_TRANSITION | PBT_RESUME);
             if (!hPowerNotif) {
                 CloseMsgQueue(hMsgQ);
                 hMsgQ = NULL;
@@ -230,46 +255,52 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     }
 
     for (;;) {
-        if (hMsgQ && hPowerNotif) {
-            DWORD elapsed = GetTickCount() - (DWORD)log_state.last_log_tick;
-            DWORD wait_ms = (elapsed >= BATT_LOG_PERIOD_MS)
-                                ? MIN_WAIT_MS
-                                : (BATT_LOG_PERIOD_MS - elapsed);
-            DWORD wr;
-            if (wait_ms < MIN_WAIT_MS) wait_ms = MIN_WAIT_MS;
-            if (wait_ms > BATT_LOG_PERIOD_MS) wait_ms = BATT_LOG_PERIOD_MS;
+        BattScreenAction action = batt_screen_action(screen, batt_ce_display_on());
+        if (queue_ready) drain_power_queue(hMsgQ);
 
-            wr = WaitForSingleObject(hMsgQ, wait_ms);
-            if (wr == WAIT_OBJECT_0) {
-                drain_power_queue(hMsgQ);
-            } else if (wr == WAIT_FAILED) {
-                StopPowerNotifications(hPowerNotif);
-                CloseMsgQueue(hMsgQ);
-                hPowerNotif = NULL;
-                hMsgQ = NULL;
-                Sleep(FALLBACK_POLL_MS);
-            }
-        } else {
-            Sleep(FALLBACK_POLL_MS);
-        }
-
-        batt_ce_query_power(&raw);
-        now_tick = GetTickCount();
-        batt_resolve_sample(&raw, &sample);
-        ipc_publish(&ipc, &sample, now_tick);
-
-        if (batt_should_log(&log_state, &sample, (unsigned int)now_tick,
-                            BATT_LOG_PERIOD_MS, NULL)) {
+        if (action == BATT_SCREEN_ENTER_OFF) {
+            screen = SCREEN_OFF;
+            off_tick = (unsigned int)GetTickCount();
             batt_ce_utc_now(&now_utc);
-            len = batt_format_sample_line(&now_utc, &sample, line, sizeof(line));
-            if (len > 0) append_log_line(line, len);
-            batt_log_state_record(&log_state, &sample, (unsigned int)now_tick);
+            len = batt_format_screen_off_line(&now_utc, last_pct, line, sizeof(line));
+            append_log_line(line, len, 0);
+        } else if (action != BATT_SCREEN_STAY_OFF) {
+            unsigned int resumed_after_s = 0;
+            if (action == BATT_SCREEN_RESUME)
+                resumed_after_s = batt_screen_off_seconds(off_tick, (unsigned int)GetTickCount());
+
+            screen = SCREEN_ON;
+            batt_ce_query_power(&raw);
+            now_tick = GetTickCount();
+            batt_resolve_sample(&raw, &sample);
+            last_pct = sample.pct;
+            ipc_publish(&ipc, &sample, now_tick);
+
+            if (batt_should_log_screen_sample(action, &log_state, &sample, (unsigned int)now_tick)) {
+                batt_ce_utc_now(&now_utc);
+                if (!log_state.has_prev) {
+                    len = batt_format_start_line(&now_utc, BATT_MOD_VERSION, line, sizeof(line));
+                    append_log_line(line, len, 1);
+                    len = batt_format_fields_line(&now_utc, &raw, line, sizeof(line));
+                    append_log_line(line, len, 1);
+                }
+                if (action == BATT_SCREEN_RESUME) {
+                    len = batt_format_screen_on_line(&now_utc, resumed_after_s, line, sizeof(line));
+                    append_log_line(line, len, 1);
+                }
+                len = batt_format_sample_line(&now_utc, &sample, line, sizeof(line));
+                append_log_line(line, len, 1);
+                batt_log_state_record(&log_state, &sample, (unsigned int)now_tick);
+            }
         }
+
+        queue_ready = wait_for_wake(screen, &log_state, &hMsgQ, &hPowerNotif, &hRefresh);
     }
 
     /* Unreachable, kept for completeness. */
     if (hPowerNotif) StopPowerNotifications(hPowerNotif);
     if (hMsgQ) CloseMsgQueue(hMsgQ);
+    if (hRefresh) CloseHandle(hRefresh);
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }
